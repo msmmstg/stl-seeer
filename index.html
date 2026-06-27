@@ -1,0 +1,234 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>STL Viewer</title>
+  <style>
+    body {
+      margin: 0;
+      background: #111;
+      color: white;
+      font-family: Arial, sans-serif;
+      overflow: hidden;
+    }
+
+    #topbar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      background: #222;
+      padding: 10px;
+      z-index: 10;
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+
+    button, input {
+      padding: 6px;
+    }
+
+    #info {
+      font-size: 14px;
+    }
+
+    canvas {
+      display: block;
+    }
+  </style>
+</head>
+<body>
+
+<div id="topbar">
+  <b>STL Viewer</b>
+  <input type="file" id="fileInput" accept=".stl">
+  <button id="wireBtn">Wireframe: Off</button>
+  <button id="resetBtn">Reset View</button>
+  <span id="info">Upload an STL file</span>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { STLLoader } from "three/addons/loaders/STLLoader.js";
+
+let scene, camera, renderer, controls;
+let mesh = null;
+let wireframe = false;
+
+const info = document.getElementById("info");
+const fileInput = document.getElementById("fileInput");
+const wireBtn = document.getElementById("wireBtn");
+const resetBtn = document.getElementById("resetBtn");
+
+init();
+animate();
+
+function init() {
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x111111);
+
+  camera = new THREE.PerspectiveCamera(
+    60,
+    window.innerWidth / window.innerHeight,
+    0.1,
+    100000
+  );
+
+  camera.position.set(80, 80, 80);
+
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  document.body.appendChild(renderer.domElement);
+
+  controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+
+  const light1 = new THREE.DirectionalLight(0xffffff, 1);
+  light1.position.set(1, 1, 1);
+  scene.add(light1);
+
+  const light2 = new THREE.DirectionalLight(0xffffff, 0.6);
+  light2.position.set(-1, -1, -1);
+  scene.add(light2);
+
+  const ambient = new THREE.AmbientLight(0xffffff, 0.4);
+  scene.add(ambient);
+
+  const grid = new THREE.GridHelper(200, 20);
+  scene.add(grid);
+
+  window.addEventListener("resize", onWindowResize);
+
+  fileInput.addEventListener("change", loadLocalSTL);
+  wireBtn.addEventListener("click", toggleWireframe);
+  resetBtn.addEventListener("click", resetView);
+
+  // Optional: auto-load model.stl if it exists in the same GitHub folder
+  loadSTLFromURL("model.stl");
+}
+
+function loadLocalSTL(event) {
+  const file = event.target.files[0];
+  if (!file) return;
+
+  const reader = new FileReader();
+
+  reader.onload = function(e) {
+    const loader = new STLLoader();
+    const geometry = loader.parse(e.target.result);
+    showModel(geometry, file.name);
+  };
+
+  reader.readAsArrayBuffer(file);
+}
+
+function loadSTLFromURL(url) {
+  const loader = new STLLoader();
+
+  loader.load(
+    url,
+    function(geometry) {
+      showModel(geometry, url);
+    },
+    undefined,
+    function() {
+      info.textContent = "Upload an STL file";
+    }
+  );
+}
+
+function showModel(geometry, name) {
+  if (mesh) {
+    scene.remove(mesh);
+    mesh.geometry.dispose();
+    mesh.material.dispose();
+  }
+
+  geometry.computeBoundingBox();
+  geometry.computeVertexNormals();
+
+  const material = new THREE.MeshStandardMaterial({
+    color: 0xcccccc,
+    metalness: 0.1,
+    roughness: 0.6,
+    wireframe: wireframe
+  });
+
+  mesh = new THREE.Mesh(geometry, material);
+  scene.add(mesh);
+
+  centerModel();
+  updateInfo(name);
+}
+
+function centerModel() {
+  const box = new THREE.Box3().setFromObject(mesh);
+  const center = box.getCenter(new THREE.Vector3());
+  const size = box.getSize(new THREE.Vector3());
+
+  mesh.position.sub(center);
+
+  const maxSize = Math.max(size.x, size.y, size.z);
+  const distance = maxSize * 2;
+
+  camera.position.set(distance, distance, distance);
+  camera.near = maxSize / 100;
+  camera.far = maxSize * 100;
+  camera.updateProjectionMatrix();
+
+  controls.target.set(0, 0, 0);
+  controls.update();
+}
+
+function updateInfo(name) {
+  const box = new THREE.Box3().setFromObject(mesh);
+  const size = box.getSize(new THREE.Vector3());
+
+  info.textContent =
+    `${name} | Size: ` +
+    `${size.x.toFixed(2)} x ${size.y.toFixed(2)} x ${size.z.toFixed(2)} units`;
+}
+
+function toggleWireframe() {
+  wireframe = !wireframe;
+
+  if (mesh) {
+    mesh.material.wireframe = wireframe;
+  }
+
+  wireBtn.textContent = wireframe ? "Wireframe: On" : "Wireframe: Off";
+}
+
+function resetView() {
+  if (mesh) {
+    centerModel();
+  }
+}
+
+function onWindowResize() {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+  controls.update();
+  renderer.render(scene, camera);
+}
+</script>
+
+</body>
+</html>
