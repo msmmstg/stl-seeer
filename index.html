@@ -2,7 +2,8 @@
 <html>
 <head>
   <meta charset="utf-8">
-  <title>STL Viewer</title>
+  <title>STL Print Preview</title>
+
   <style>
     body {
       margin: 0;
@@ -28,10 +29,24 @@
 
     button, input {
       padding: 6px;
+      cursor: pointer;
     }
 
     #info {
       font-size: 14px;
+    }
+
+    #progressBox {
+      width: 160px;
+      height: 12px;
+      background: #444;
+      border: 1px solid #777;
+    }
+
+    #progressBar {
+      height: 100%;
+      width: 0%;
+      background: #00d084;
     }
 
     canvas {
@@ -39,14 +54,29 @@
     }
   </style>
 </head>
+
 <body>
 
 <div id="topbar">
-  <b>STL Viewer</b>
+  <b>STL Print Preview</b>
+
   <input type="file" id="fileInput" accept=".stl">
+
+  <button id="startBtn">Start Print</button>
+  <button id="pauseBtn">Pause</button>
+  <button id="restartBtn">Restart</button>
   <button id="wireBtn">Wireframe: Off</button>
-  <button id="resetBtn">Reset View</button>
-  <span id="info">Upload an STL file</span>
+
+  <label>
+    Speed:
+    <input id="speedSlider" type="range" min="0.2" max="5" step="0.1" value="1">
+  </label>
+
+  <div id="progressBox">
+    <div id="progressBar"></div>
+  </div>
+
+  <span id="info">Upload an STL file or add model.stl</span>
 </div>
 
 <script type="importmap">
@@ -63,17 +93,40 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { STLLoader } from "three/addons/loaders/STLLoader.js";
 
-let scene, camera, renderer, controls;
-let mesh = null;
+let scene;
+let camera;
+let renderer;
+let controls;
+
+let printedMesh = null;
+let ghostMesh = null;
+let modelGeometry = null;
+
 let wireframe = false;
+let isPrinting = false;
+let progress = 0;
+let lastTime = 0;
+
+let modelHeight = 1;
+let modelSize = new THREE.Vector3(1, 1, 1);
+
+let printPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+
+let nozzle;
+let gantry;
+let layerLine;
 
 const info = document.getElementById("info");
 const fileInput = document.getElementById("fileInput");
+const startBtn = document.getElementById("startBtn");
+const pauseBtn = document.getElementById("pauseBtn");
+const restartBtn = document.getElementById("restartBtn");
 const wireBtn = document.getElementById("wireBtn");
-const resetBtn = document.getElementById("resetBtn");
+const speedSlider = document.getElementById("speedSlider");
+const progressBar = document.getElementById("progressBar");
 
 init();
-animate();
+animate(0);
 
 function init() {
   scene = new THREE.Scene();
@@ -86,37 +139,124 @@ function init() {
     100000
   );
 
-  camera.position.set(80, 80, 80);
+  camera.position.set(90, 70, 90);
 
   renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.localClippingEnabled = true;
   document.body.appendChild(renderer.domElement);
 
   controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
 
-  const light1 = new THREE.DirectionalLight(0xffffff, 1);
-  light1.position.set(1, 1, 1);
-  scene.add(light1);
-
-  const light2 = new THREE.DirectionalLight(0xffffff, 0.6);
-  light2.position.set(-1, -1, -1);
-  scene.add(light2);
-
-  const ambient = new THREE.AmbientLight(0xffffff, 0.4);
+  const ambient = new THREE.AmbientLight(0xffffff, 0.45);
   scene.add(ambient);
 
-  const grid = new THREE.GridHelper(200, 20);
-  scene.add(grid);
+  const light1 = new THREE.DirectionalLight(0xffffff, 1);
+  light1.position.set(80, 120, 80);
+  scene.add(light1);
+
+  const light2 = new THREE.DirectionalLight(0xffffff, 0.5);
+  light2.position.set(-80, 60, -80);
+  scene.add(light2);
+
+  makePrinter();
 
   window.addEventListener("resize", onWindowResize);
 
   fileInput.addEventListener("change", loadLocalSTL);
+  startBtn.addEventListener("click", startPrint);
+  pauseBtn.addEventListener("click", pausePrint);
+  restartBtn.addEventListener("click", restartPrint);
   wireBtn.addEventListener("click", toggleWireframe);
-  resetBtn.addEventListener("click", resetView);
 
-  // Optional: auto-load model.stl if it exists in the same GitHub folder
   loadSTLFromURL("model.stl");
+}
+
+function makePrinter() {
+  const plateMaterial = new THREE.MeshStandardMaterial({
+    color: 0x333333,
+    roughness: 0.7
+  });
+
+  const plate = new THREE.Mesh(
+    new THREE.BoxGeometry(140, 2, 140),
+    plateMaterial
+  );
+  plate.position.y = -1;
+  scene.add(plate);
+
+  const grid = new THREE.GridHelper(140, 14);
+  grid.position.y = 0.05;
+  scene.add(grid);
+
+  const frameMaterial = new THREE.MeshStandardMaterial({
+    color: 0x777777,
+    metalness: 0.2,
+    roughness: 0.5
+  });
+
+  const postGeo = new THREE.BoxGeometry(4, 100, 4);
+
+  const posts = [
+    [-70, 50, -70],
+    [70, 50, -70],
+    [-70, 50, 70],
+    [70, 50, 70]
+  ];
+
+  for (const p of posts) {
+    const post = new THREE.Mesh(postGeo, frameMaterial);
+    post.position.set(p[0], p[1], p[2]);
+    scene.add(post);
+  }
+
+  gantry = new THREE.Mesh(
+    new THREE.BoxGeometry(130, 4, 4),
+    frameMaterial
+  );
+  gantry.position.set(0, 50, -72);
+  scene.add(gantry);
+
+  const nozzleMaterial = new THREE.MeshStandardMaterial({
+    color: 0xffaa00,
+    metalness: 0.4,
+    roughness: 0.3
+  });
+
+  nozzle = new THREE.Group();
+
+  const head = new THREE.Mesh(
+    new THREE.BoxGeometry(16, 10, 12),
+    nozzleMaterial
+  );
+  head.position.y = 5;
+  nozzle.add(head);
+
+  const tip = new THREE.Mesh(
+    new THREE.ConeGeometry(5, 12, 24),
+    nozzleMaterial
+  );
+  tip.rotation.x = Math.PI;
+  tip.position.y = -6;
+  nozzle.add(tip);
+
+  nozzle.position.set(0, 15, -35);
+  scene.add(nozzle);
+
+  const lineMaterial = new THREE.MeshBasicMaterial({
+    color: 0x00d084,
+    transparent: true,
+    opacity: 0.8
+  });
+
+  layerLine = new THREE.Mesh(
+    new THREE.BoxGeometry(50, 0.4, 50),
+    lineMaterial
+  );
+  layerLine.position.y = 0.2;
+  layerLine.visible = false;
+  scene.add(layerLine);
 }
 
 function loadLocalSTL(event) {
@@ -144,89 +284,171 @@ function loadSTLFromURL(url) {
     },
     undefined,
     function() {
-      info.textContent = "Upload an STL file";
+      info.textContent = "Upload an STL file or add model.stl";
     }
   );
 }
 
 function showModel(geometry, name) {
-  if (mesh) {
-    scene.remove(mesh);
-    mesh.geometry.dispose();
-    mesh.material.dispose();
-  }
+  clearOldModel();
+
+  geometry.computeBoundingBox();
+
+  const box = geometry.boundingBox;
+  const centerX = (box.min.x + box.max.x) / 2;
+  const centerZ = (box.min.z + box.max.z) / 2;
+
+  geometry.translate(-centerX, -box.min.y, -centerZ);
 
   geometry.computeBoundingBox();
   geometry.computeVertexNormals();
 
-  const material = new THREE.MeshStandardMaterial({
-    color: 0xcccccc,
-    metalness: 0.1,
-    roughness: 0.6,
-    wireframe: wireframe
+  modelGeometry = geometry;
+  modelSize = geometry.boundingBox.getSize(new THREE.Vector3());
+  modelHeight = modelSize.y;
+
+  const printedMaterial = new THREE.MeshStandardMaterial({
+    color: 0x00d084,
+    metalness: 0.05,
+    roughness: 0.45,
+    wireframe: wireframe,
+    clippingPlanes: [printPlane],
+    clipShadows: true
   });
 
-  mesh = new THREE.Mesh(geometry, material);
-  scene.add(mesh);
+  printedMesh = new THREE.Mesh(modelGeometry, printedMaterial);
+  scene.add(printedMesh);
 
-  centerModel();
-  updateInfo(name);
-}
+  const ghostMaterial = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    transparent: true,
+    opacity: 0.15,
+    roughness: 0.8,
+    wireframe: true
+  });
 
-function centerModel() {
-  const box = new THREE.Box3().setFromObject(mesh);
-  const center = box.getCenter(new THREE.Vector3());
-  const size = box.getSize(new THREE.Vector3());
+  ghostMesh = new THREE.Mesh(modelGeometry.clone(), ghostMaterial);
+  scene.add(ghostMesh);
 
-  mesh.position.sub(center);
+  layerLine.scale.set(
+    Math.max(modelSize.x / 50, 0.2),
+    1,
+    Math.max(modelSize.z / 50, 0.2)
+  );
 
-  const maxSize = Math.max(size.x, size.y, size.z);
-  const distance = maxSize * 2;
+  progress = 0;
+  isPrinting = false;
+  updatePrintAnimation();
 
-  camera.position.set(distance, distance, distance);
-  camera.near = maxSize / 100;
-  camera.far = maxSize * 100;
-  camera.updateProjectionMatrix();
-
-  controls.target.set(0, 0, 0);
-  controls.update();
-}
-
-function updateInfo(name) {
-  const box = new THREE.Box3().setFromObject(mesh);
-  const size = box.getSize(new THREE.Vector3());
+  fitCameraToModel();
 
   info.textContent =
-    `${name} | Size: ` +
-    `${size.x.toFixed(2)} x ${size.y.toFixed(2)} x ${size.z.toFixed(2)} units`;
+    `${name} | Size: ${modelSize.x.toFixed(2)} x ${modelSize.y.toFixed(2)} x ${modelSize.z.toFixed(2)} units`;
+}
+
+function clearOldModel() {
+  if (printedMesh) {
+    scene.remove(printedMesh);
+    printedMesh.material.dispose();
+    printedMesh = null;
+  }
+
+  if (ghostMesh) {
+    scene.remove(ghostMesh);
+    ghostMesh.geometry.dispose();
+    ghostMesh.material.dispose();
+    ghostMesh = null;
+  }
+}
+
+function startPrint() {
+  if (!printedMesh) return;
+  isPrinting = true;
+}
+
+function pausePrint() {
+  isPrinting = false;
+}
+
+function restartPrint() {
+  if (!printedMesh) return;
+  progress = 0;
+  isPrinting = true;
+  updatePrintAnimation();
+}
+
+function updatePrintAnimation() {
+  if (!printedMesh) return;
+
+  const printedHeight = modelHeight * progress;
+
+  printPlane.constant = -printedHeight;
+
+  progressBar.style.width = `${Math.round(progress * 100)}%`;
+
+  layerLine.visible = progress > 0 && progress < 1;
+  layerLine.position.y = printedHeight + 0.2;
+
+  nozzle.position.y = printedHeight + 18;
+  nozzle.position.x = Math.sin(performance.now() * 0.004) * Math.min(modelSize.x * 0.45, 45);
+  nozzle.position.z = Math.cos(performance.now() * 0.003) * Math.min(modelSize.z * 0.45, 45);
+
+  gantry.position.y = printedHeight + 25;
+
+  if (progress >= 1) {
+    isPrinting = false;
+    layerLine.visible = false;
+  }
 }
 
 function toggleWireframe() {
   wireframe = !wireframe;
 
-  if (mesh) {
-    mesh.material.wireframe = wireframe;
+  if (printedMesh) {
+    printedMesh.material.wireframe = wireframe;
   }
 
   wireBtn.textContent = wireframe ? "Wireframe: On" : "Wireframe: Off";
 }
 
-function resetView() {
-  if (mesh) {
-    centerModel();
+function fitCameraToModel() {
+  const maxSize = Math.max(modelSize.x, modelSize.y, modelSize.z, 50);
+  const distance = maxSize * 2.2;
+
+  camera.position.set(distance, distance * 0.7, distance);
+  camera.near = 0.1;
+  camera.far = distance * 20;
+  camera.updateProjectionMatrix();
+
+  controls.target.set(0, modelHeight / 2, 0);
+  controls.update();
+}
+
+function animate(time) {
+  requestAnimationFrame(animate);
+
+  const delta = (time - lastTime) / 1000;
+  lastTime = time;
+
+  if (isPrinting && printedMesh) {
+    const speed = Number(speedSlider.value);
+    progress += delta * 0.08 * speed;
+
+    if (progress > 1) {
+      progress = 1;
+    }
   }
+
+  updatePrintAnimation();
+
+  controls.update();
+  renderer.render(scene, camera);
 }
 
 function onWindowResize() {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
-}
-
-function animate() {
-  requestAnimationFrame(animate);
-  controls.update();
-  renderer.render(scene, camera);
 }
 </script>
 
